@@ -80,6 +80,8 @@ public:
   };
 
   struct access_scratch {
+    sn::crypto::buffered_prng<> shuffle;
+
     void configure(const geometry& shape, std::uint32_t bucket_real_size) {
       path.configure(shape.height, shape.bucket_total_size);
       bucket_real_buf.assign(bucket_real_size, block_t{});
@@ -92,6 +94,8 @@ public:
   };
 
   struct eviction_scratch {
+    sn::crypto::buffered_prng<> shuffle;
+
     void configure(const geometry& shape, std::uint32_t bucket_real_size) {
       path.configure(shape.height, shape.bucket_total_size);
       bucket_real_buf.assign(bucket_real_size, block_t{});
@@ -279,9 +283,6 @@ public:
   sn::oram::uid_generator& uid_gen() noexcept { return uid_gen_; }
   const sn::oram::uid_generator& uid_gen() const noexcept { return uid_gen_; }
 
-  sn::crypto::buffered_prng<>& prng() noexcept { return prng_; }
-  const sn::crypto::buffered_prng<>& prng() const noexcept { return prng_; }
-
 #if defined(ORAM_DEBUG)
   sn::oram::tree::assigned_block_map& assigned_blocks() noexcept { return assigned_blocks_; }
   const sn::oram::tree::assigned_block_map& assigned_blocks() const noexcept { return assigned_blocks_; }
@@ -384,9 +385,7 @@ private:
       return stash_bound;
     }
 
-    // default: use the theoretical minimum for target failure probability
-    constexpr std::uint64_t k_security_parameter = 80;
-    return analysis::stash_bound(opts.bucket_real_size, base_eviction_rate, k_security_parameter);
+    return analysis::stash_bound(opts.bucket_real_size, base_eviction_rate, analysis::overflow_bits);
   }
 
   static geometry derive_geometry(const options_t& opts) {
@@ -511,7 +510,7 @@ private:
     cfg.limits.evictslots_per_path = geom.non_overlapping_subpath_height * cfg.bucket.real;
     sn::util::log::ensure(cfg.limits.evictslots_per_path > 0, "zingoram::state: evictslots_per_path must be positive");
 
-    cfg.balls_and_bins_security = 80;
+    cfg.balls_and_bins_security = analysis::overflow_bits;
     cfg.shape.subtree_count = geom.subtree_count;
     cfg.disjoint_epoch_mode = disjoint_epoch_mode;
     cfg.single_thread_access = derived.single_thread_access;

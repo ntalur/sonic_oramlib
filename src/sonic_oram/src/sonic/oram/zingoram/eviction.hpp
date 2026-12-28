@@ -218,7 +218,6 @@ inline void rebuild_subtrees(
   auto& storage = st.storage();
   auto& stash = st.stash();
   auto& uid_gen = st.uid_gen();
-  auto& prng = st.prng();
   auto& epochs = st.epoch_states();
 
   const std::size_t subtree_count = static_cast<std::size_t>(geom.subtree_count);
@@ -282,7 +281,7 @@ inline void rebuild_subtrees(
           sn::util::span<const block_t> real_span(
               subpath_span.begin() + bucket_index * bucket_real_size, bucket_real_size
           );
-          bucket.rebuild(real_span, uid_gen, prng);
+          bucket.rebuild(real_span, uid_gen, ctx.shuffle);
           // publish bucket sync metadata after rebuild
           epoch.publish_after_eviction_rebuild();
         }

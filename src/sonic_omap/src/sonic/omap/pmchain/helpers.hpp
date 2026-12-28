@@ -1,14 +1,10 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #include "sonic/omap/pmchain/state.hpp"
 #include "sonic/util/profiling.hpp"
-#include "sonic/util/span.hpp"
-#include "sonic/obliv/ops/platform_ops.hpp"
 
 namespace sn::omap::pmchain {
 
@@ -41,33 +37,6 @@ inline void initialize_worker_states(state<O2THClient, OramClient>& st) {
   for (auto& worker : st.worker_states) {
     st.oram.configure_access_scratch(worker.scratch);
   }
-}
-
-template <typename O2THClient, typename OramClient> inline void initialize_dataset(state<O2THClient, OramClient>& st) {
-  sn_prof_zone("pmchain.initialize_dataset");
-  // posmap dataset stores one entry per logical block id
-  using data_query = typename state<O2THClient, OramClient>::data_query;
-  for (std::size_t ix = 0; ix < st.posmap_data.size(); ++ix) {
-    auto& dq = st.posmap_data[ix];
-    dq.key = static_cast<typename state<O2THClient, OramClient>::key_type>(ix);
-    // set initial (addr,ctr) tuple
-    auto* words = reinterpret_cast<std::uint32_t*>(dq.data.data());
-    words[0] = static_cast<std::uint32_t>(ix);
-    words[1] = 0U;
-    // all dq ops from the posmap dataset are mutate-reads
-    dq.flags = static_cast<std::uint8_t>(data_query::flag::query_read);
-  }
-}
-
-template <typename O2THClient, typename OramClient>
-[[nodiscard]] inline typename state<O2THClient, OramClient>::types::addrctr_tuple decode_addrctr_tuple(
-    const typename state<O2THClient, OramClient>::req_type& request
-) noexcept {
-  const auto* words = reinterpret_cast<const std::uint32_t*>(request.data.data());
-  typename state<O2THClient, OramClient>::types::addrctr_tuple tup{};
-  tup.address = words[0];
-  tup.counter = words[1];
-  return tup;
 }
 
 } // namespace sn::omap::pmchain

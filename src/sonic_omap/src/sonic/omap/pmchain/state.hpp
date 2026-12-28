@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "sonic/omap/pmchain/position_map.hpp"
 #include "sonic/omap/pmchain/types.hpp"
 #include "sonic/threads/thread_team.hpp"
 #include "sonic/util/log.hpp"
@@ -33,6 +34,7 @@ template <typename O2THClient, typename OramClient> struct state {
   ) :
       cfg(cfg_in),
       posmap(posmap_in),
+      positions(cfg_in.block_count, cfg_in.batch_size),
       oram(oram_in),
       access_team(std::move(access_team_in)),
       oram_team(access_team.limited_to(resolve_oram_parallelism(cfg_in, access_team.logical_threads()))),
@@ -84,20 +86,13 @@ template <typename O2THClient, typename OramClient> struct state {
 
   config cfg{};
   o2th_client_type& posmap;
+  position_map<O2THClient> positions;
   oram_client_type& oram;
   sn::threads::thread_team access_team;
   sn::threads::thread_team oram_team;
   bool pending_flush = false;
   bool retrieval_ready = false;
 
-  std::vector<data_query> posmap_data{};
-  std::vector<maybe_dummy<req_type>> posmap_reqs{};
-  std::vector<bucket_index> pos_buf_l1{};
-  std::vector<bucket_index> pos_buf_l2{};
-
-  std::vector<maybe_dummy<req_type>> retrieve_buffer{};
-  std::vector<std::uint8_t> compact_marks{};
-  std::vector<std::size_t> compact_prefix{};
   std::vector<std::uint8_t> oram_buffers{};
 
   std::vector<worker_state> worker_states{};

@@ -304,7 +304,7 @@ template <typename Ctx> void orcompact_parallel(Ctx& ctx, std::size_t begin, std
 
   auto loop = [&](std::size_t i) noexcept {
     auto* left = ctx.data + begin + i;
-    auto* right = ctx.data + right_begin + i;
+    auto* right = ctx.data + begin + pow2 + i;
     const bool cond = i >= left_marked;
     swap_element(left, right, cond);
     ctx.hook(left, right, cond);

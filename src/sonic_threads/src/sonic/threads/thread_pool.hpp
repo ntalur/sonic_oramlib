@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -83,22 +84,28 @@ public:
   static void reset_worker_index() noexcept { detail::tls_worker_index = invalid_worker_index; }
 
 private:
-  struct worker_state {
-    std::atomic<bool> attached{false};
+  friend class thread_team;
+
+  enum class worker_status { detached, busy, idle };
+
+  struct alignas(64) worker_state {
+    std::atomic<worker_status> status{worker_status::detached};
+    std::atomic<work_item*> assigned{nullptr};
   };
 
   struct alignas(64) queue_state {
-    work_item* head = nullptr;
+    std::atomic<work_item*> head{nullptr};
     work_item* tail = nullptr;
   };
 
-  work_item* pop_next_work() noexcept;
-  work_item* wait_for_work() noexcept;
+  void schedule_team(std::span<task> tasks);
+  void enqueue(work_item& work) noexcept;
+  void wake_parked(int count) noexcept;
+  work_item* wait_for_work(worker_state& worker) noexcept;
 
   park_mode park_mode_ = kDefaultParkMode;
   std::vector<worker_state> workers_;
   mutex queue_lock_;
-  condition_variable queue_cond_;
   queue_state queue_;
   std::atomic<bool> shutting_down_{false};
   std::atomic<bool> park_requested_{false};
@@ -204,30 +211,30 @@ inline thread_pool::thread_pool(std::size_t worker_capacity, park_mode mode) :
 inline thread_pool::~thread_pool() { request_stop(); }
 
 inline void thread_pool::park() noexcept {
-  if (!detail::park_supports_sleep(park_mode_)) {
-    return;
+  if (detail::park_supports_sleep(park_mode_)) {
+    park_requested_.store(true, std::memory_order_release);
   }
-  park_requested_.store(true, std::memory_order_release);
+}
 
-  queue_cond_.notify_all();
+inline void thread_pool::wake_parked(int count) noexcept {
+  if (park_requested_.load(std::memory_order_acquire)) {
+    park_seq_.fetch_add(1, std::memory_order_release);
+    detail::park_wake(park_mode_, park_seq_, count);
+  }
 }
 
 inline void thread_pool::unpark() noexcept {
-  if (!detail::park_supports_sleep(park_mode_)) {
-    return;
-  }
+  unique_lock<mutex> lock(queue_lock_);
+  wake_parked(detail::kParkWakeAll);
   park_requested_.store(false, std::memory_order_release);
-  park_seq_.fetch_add(1, std::memory_order_acq_rel);
-  detail::park_wake(park_mode_, park_seq_, detail::kParkWakeAll);
-  queue_cond_.notify_all();
 }
 
 inline worker_slot thread_pool::attach_worker(std::size_t index) {
   if (index >= workers_.size()) {
     throw std::out_of_range("worker index out of range");
   }
-  bool expected = false;
-  if (!workers_[index].attached.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+  auto expected = worker_status::detached;
+  if (!workers_[index].status.compare_exchange_strong(expected, worker_status::busy, std::memory_order_acq_rel)) {
     throw std::logic_error("worker already attached");
   }
   return worker_slot(this, index);
@@ -237,88 +244,88 @@ inline void thread_pool::detach_worker(worker_slot& slot) {
   if (!slot.valid() || slot.pool_ != this) {
     throw std::logic_error("slot does not belong to this pool");
   }
-  workers_[slot.index_].attached.store(false, std::memory_order_release);
+  workers_[slot.index_].status.store(worker_status::detached, std::memory_order_release);
   slot.pool_ = nullptr;
 }
 
 inline void thread_pool::request_stop() noexcept {
+  unique_lock<mutex> lock(queue_lock_);
   shutting_down_.store(true, std::memory_order_release);
-  if (detail::park_supports_sleep(park_mode_)) {
+  wake_parked(detail::kParkWakeAll);
+}
 
-    park_requested_.store(false, std::memory_order_release);
-    park_seq_.fetch_add(1, std::memory_order_acq_rel);
+inline void thread_pool::enqueue(work_item& work) noexcept {
+  if (queue_.tail) {
+    queue_.tail->next = &work;
+  } else {
+    queue_.head.store(&work, std::memory_order_release);
   }
-  queue_lock_.lock();
-  queue_cond_.notify_all();
-  queue_lock_.unlock();
-  if (detail::park_supports_sleep(park_mode_)) {
-    detail::park_wake(park_mode_, park_seq_, detail::kParkWakeAll);
-  }
+  queue_.tail = &work;
 }
 
 inline void thread_pool::schedule(work_item& work) {
+  unique_lock<mutex> lock(queue_lock_);
   if (stop_requested()) {
     work.complete();
     throw std::runtime_error("thread pool stop requested");
   }
-
   work.prepare_launch();
+  enqueue(work);
+  wake_parked(1);
+}
 
-  queue_lock_.lock();
-  if (shutting_down_.load(std::memory_order_acquire)) {
-    queue_lock_.unlock();
-    work.complete();
+inline void thread_pool::schedule_team(std::span<task> tasks) {
+  unique_lock<mutex> lock(queue_lock_);
+  if (stop_requested()) {
     throw std::runtime_error("thread pool stop requested");
   }
 
-  work.next = nullptr;
-  if (!queue_.tail) {
-    queue_.head = &work;
-    queue_.tail = &work;
-  } else {
-    queue_.tail->next = &work;
-    queue_.tail = &work;
-  }
-  queue_cond_.notify_one();
-  if (detail::park_supports_sleep(park_mode_) && park_requested_.load(std::memory_order_acquire)) {
-
-    park_seq_.fetch_add(1, std::memory_order_acq_rel);
-    detail::park_wake(park_mode_, park_seq_, 1);
-  }
-  queue_lock_.unlock();
-}
-
-inline work_item* thread_pool::pop_next_work() noexcept {
-  work_item* work = queue_.head;
-  if (work) {
-    queue_.head = work->next;
-    if (!queue_.head) {
-      queue_.tail = nullptr;
+  for (std::size_t i = 0; i < tasks.size(); ++i) {
+    auto& worker = workers_[i];
+    auto& work = tasks[i];
+    work.prepare_launch();
+    if (worker.status.load(std::memory_order_acquire) == worker_status::idle) {
+      worker.status.store(worker_status::busy, std::memory_order_relaxed);
+      worker.assigned.store(&work, std::memory_order_release);
+    } else {
+      enqueue(work);
     }
   }
-  return work;
+  wake_parked(detail::kParkWakeAll);
 }
 
-inline work_item* thread_pool::wait_for_work() noexcept {
-  unique_lock<mutex> lock(queue_lock_);
+inline work_item* thread_pool::wait_for_work(worker_state& worker) noexcept {
   for (;;) {
-    if (auto* work = pop_next_work()) {
+    if (auto* work = worker.assigned.load(std::memory_order_acquire)) {
+      worker.assigned.store(nullptr, std::memory_order_relaxed);
       return work;
     }
-
-    if (shutting_down_.load(std::memory_order_acquire)) {
-      return nullptr;
-    }
-
-    if (detail::park_supports_sleep(park_mode_) && park_requested_.load(std::memory_order_acquire)) {
-      const std::uint32_t expected = park_seq_.load(std::memory_order_acquire);
-      lock.unlock();
-      detail::park_wait(park_mode_, park_seq_, expected);
-      lock.lock();
+    if (!queue_.head.load(std::memory_order_relaxed) && !park_requested_.load(std::memory_order_relaxed) &&
+        !stop_requested()) {
+      cpu_relax();
       continue;
     }
 
-    queue_cond_.wait(lock);
+    unique_lock<mutex> lock(queue_lock_);
+    if (worker.assigned.load(std::memory_order_relaxed)) {
+      continue;
+    }
+    if (auto* work = queue_.head.load(std::memory_order_relaxed)) {
+      worker.status.store(worker_status::busy, std::memory_order_relaxed);
+      queue_.head.store(work->next, std::memory_order_relaxed);
+      if (!work->next) {
+        queue_.tail = nullptr;
+      }
+      return work;
+    }
+    if (stop_requested()) {
+      return nullptr;
+    }
+    if (park_requested_.load(std::memory_order_acquire)) {
+      const auto expected = park_seq_.load(std::memory_order_relaxed);
+      lock.unlock();
+      detail::park_wait(park_mode_, park_seq_, expected);
+    }
   }
 }
 
@@ -328,16 +335,13 @@ inline void thread_pool::worker_loop(worker_slot& slot) {
   }
 
   detail::tls_worker_index = slot.index_;
-
-  for (;;) {
-    work_item* work = wait_for_work();
-    if (!work) {
-      break;
-    }
-
+  auto& worker = workers_[slot.index_];
+  worker.status.store(worker_status::idle, std::memory_order_release);
+  while (auto* work = wait_for_work(worker)) {
     if (auto fn = work->function()) {
       fn(work->argument());
     }
+    worker.status.store(worker_status::idle, std::memory_order_release);
     work->complete();
   }
 

@@ -1,100 +1,49 @@
-# SONIC Artifact
+# SONIC++
 
-## requirements
+In [SONIC][paper] (USENIX Security 2026), we introduced the first concurrent, doubly oblivious tree ORAM for trusted execution environments (TEEs).
 
-- ubuntu 22.04 x86_64 tested
-- sgx driver, ensure `/dev/sgx_enclave` and `/dev/sgx_provision`
-- docker
+**SONIC++** is our optimized implementation of SONIC. We use SONIC’s forest layout for both parallel access and parallel eviction.
 
-## native (non-sgx)
+**[Parallel access][access].** We group requests by the subtree containing each block’s current leaf. We process subtrees in parallel, with one reader per subtree. The reader [scans the path and stash][scan] for each request. This eliminates the extra dummy slots and bucket reshuffles SONIC uses to support concurrent readers in the same bucket.
 
-**NOTE: native runs directly on the host OS.** this is intended for development, or for tdx/sev cvms, where the host OS is trusted.
+**[Greedy eviction][eviction].** We implement SONIC’s greedy multipath eviction with optimized oblivious primitives and SIMD. For small blocks, we use [oblivious expansion][placement]. For large blocks, we use a [Waksman network][waksman].
 
-container:
+## Use SONIC++
+
+The ORAM [tree client][access] supports individual accesses and parallel batches of distinct addresses. The caller supplies the current and next leaf positions for each access.
+
+### Position map
+
+The position map can be stored by any oblivious array, or implicitly in a data structure. The choice of position map depends on the target workload.
+
+For the high-throughput setting in our paper, our PMCHAIN construction uses a parallel oblivious hashtable to store the position map, and a SONIC tree to store data.
+PMCHAIN trades latency for throughput by amortizing a scan of the position map across a large batch of requests.
+
+For the low-latency setting, the position map can be accessed obliviously using established techniques such as [recursive ORAM][recursive] or [ODS pointers][ods].
+
+### Build
+
+Build the C++20 project on x86-64 with Clang, CMake, Ninja and OpenSSL.
+For supported hardware, enable AVX-512 with `-DSONIC_ENABLE_AVX512=ON`.
+
 ```sh
-docker build -t localhost/sonic2-native -f docker/sonic2_native.docker .
-docker run --rm -it -v "$PWD":/prj localhost/sonic2-native
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+cmake --build build
 ```
 
-build:
-```sh
-CC=clang CXX=clang++ cmake -G Ninja -B build-clang-release -DCMAKE_BUILD_TYPE=Release -DSONIC_BUILD_APPLICATIONS=ON
-cmake --build build-clang-release --parallel
-```
+## Reproduce SONIC
 
-## sgx
+Our original [SONIC artifact][artifact] earned all three USENIX Security 2026
+badges, including **Results Reproduced**. The [artifact appendix][appendix]
+gives the steps to reproduce the paper’s experiments.
 
-container:
-```sh
-docker build -t localhost/sonic2-sgx -f docker/sonic2_sgx.docker .
-docker run --privileged --device /dev/sgx_enclave:/dev/sgx_enclave --device /dev/sgx_provision:/dev/sgx_provision --rm -it -v "$PWD":/prj localhost/sonic2-sgx bash
-```
-
-build:
-```sh
-CC=clang CXX=clang++ cmake -G Ninja -B build-sgx-clang -DCMAKE_BUILD_TYPE=Release -DSONIC_PLATFORM=sgx -DSONIC_DEMO_SGX_MODE=HW -DSONIC_BUILD_APPLICATIONS=ON -DSONIC_BUILD_DISTRIBUTED=ON
-cmake --build build-sgx-clang --parallel
-```
-
-check:
-```sh
-./build-sgx-clang/bin/sonic_demo_sgx -h
-```
-
-## graphmap
-
-sgx:
-```sh
-./build-sgx-clang/bin/sonic_demo_sgx pathoram experiment -N 65536 -B 64 -Z 4 -m 1024
-```
-
-native:
-```sh
-./build-clang-release/bin/sonic_oram_demo pathoram experiment -N 65536 -B 64 -Z 4 -m 1024
-```
-
-expected: `pathoram experiment ok`.
-
-## sonic
-
-sgx:
-```sh
-./build-sgx-clang/bin/sonic_demo_sgx zingoram experiment -N 65536 -B 64 -Z 8 -S 12 --routing-depth 3 --evict-batch 1 -T 1 -m 1024
-./build-sgx-clang/bin/sonic_demo_sgx zingoram-disjoint experiment -N 65536 -B 64 -Z 8 -S 12 --routing-depth 3 --evict-batch 1 -T 1 --disjoint-epoch 1024 -m 1024
-```
-
-native:
-```sh
-./build-clang-release/bin/sonic_oram_demo zingoram experiment -N 65536 -B 64 -Z 8 -S 12 --routing-depth 3 --evict-batch 1 -T 1 -m 1024
-./build-clang-release/bin/sonic_oram_demo zingoram-disjoint experiment -N 65536 -B 64 -Z 8 -S 12 --routing-depth 3 --evict-batch 1 -T 1 --disjoint-epoch 1024 -m 1024
-```
-
-expected: `zingoram experiment ok` and `zingoram-disjoint experiment ok`.
-
-## map
-
-algorithm sources:
-
-- `src/sonic_omap`: OMAP and subORAM code
-    - O2TH OMAP: `src/sonic_omap/src/sonic/omap/o2th`
-    - PMChain OMAP: `src/sonic_omap/src/sonic/omap/pmchain`
-- `src/sonic_oram`: GraphMap and SONIC ORAM code
-    - GraphMap ORAM: `src/sonic_oram/src/sonic/oram/pathoram`
-    - SONIC ORAM: `src/sonic_oram/src/sonic/oram/zingoram`
-
-application entrypoints:
-
-- `src/apps`: demo applications
-    - SONIC Demo CLI: `src/apps/sonic_demo`
-    - Distributed OMAP CLI: `src/apps/scooby_node`
-
-supporting libraries:
-
-- `src/sonic_crypto`: crypto library
-- `src/sonic_dist`: distributed library
-- `src/sonic_obliv`: oblivious primitives library
-- `src/sonic_sgxbridge`: sgx support library
-- `src/sonic_sortshuffle`: oblivious sort/shuffle library
-- `src/sonic_threads`: threading library
-- `src/sonic_util`: utility library
-- `src/compat`: platform glue
+[paper]: https://www.usenix.org/conference/usenixsecurity26/presentation/talur
+[waksman]: https://doi.org/10.1145/321439.321449
+[recursive]: https://doi.org/10.1007/978-3-642-25385-0_11
+[ods]: https://doi.org/10.1145/2660267.2660314
+[artifact]: https://zenodo.org/records/21522021
+[appendix]: https://www.usenix.org/system/files/usenixsecurity26-artifact-talur.pdf#page=2
+[access]: src/sonic_oram/src/sonic/oram/sonicpp/client.hpp
+[scan]: src/sonic_oram/src/sonic/oram/sonicpp/subtree.hpp
+[eviction]: src/sonic_oram/src/sonic/oram/sonicpp/eviction.hpp
+[placement]: src/sonic_oram/src/sonic/oram/sonicpp/placement.hpp

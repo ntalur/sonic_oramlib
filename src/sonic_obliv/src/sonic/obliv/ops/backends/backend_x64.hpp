@@ -19,10 +19,6 @@ namespace backends {
 struct backend_x64 final {
   static constexpr const char* name = "x64";
 
-  [[nodiscard]] static inline __attribute__((always_inline)) __mmask8 bool_to_mask8(const bool cond) {
-    return static_cast<__mmask8>(0 - static_cast<unsigned int>(cond));
-  }
-
 #ifdef __SSE2__
 #define SN_OBLIV_CT_SUPPORTS_UINT128 1
 #endif
@@ -56,10 +52,8 @@ struct backend_x64 final {
 #endif
 
   struct condition_masks {
-    bool cond;
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT512
     __m512i vec512;
-    __mmask8 blend64;
 #endif
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT256
     __m256i vec256;
@@ -72,56 +66,34 @@ struct backend_x64 final {
     uint8_t mask8;
   };
 
+  static inline uint64_t condition_mask(bool cond) {
+    uint64_t mask = 0ULL - static_cast<uint64_t>(cond);
+    asm("" : "+r"(mask));
+    return mask;
+  }
+
   [[nodiscard]] static inline __attribute__((always_inline)) condition_masks make_condition_masks(bool cond) {
     condition_masks masks{};
-    masks.cond = cond;
-    const uint64_t mask64 = 0ULL - static_cast<uint64_t>(cond);
+    const auto mask64 = condition_mask(cond);
     masks.mask64 = mask64;
     masks.mask32 = static_cast<uint32_t>(mask64);
     masks.mask8 = static_cast<uint8_t>(mask64);
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT512
-    const long long lane = -static_cast<long long>(cond);
-    masks.vec512 = _mm512_set1_epi64(lane);
-    masks.blend64 = cond ? 0xFF : 0x00;
+    masks.vec512 = _mm512_set1_epi64(static_cast<long long>(mask64));
 #endif
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT256
-    masks.vec256 = _mm256_set1_epi64x(-static_cast<long long>(cond));
+    masks.vec256 = _mm256_set1_epi64x(static_cast<long long>(mask64));
 #endif
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT128
-    masks.vec128 = _mm_set1_epi64x(-static_cast<long long>(cond));
+    masks.vec128 = _mm_set1_epi64x(static_cast<long long>(mask64));
 #endif
     return masks;
   }
 
-#if defined(SN_OBLIV_CT_SUPPORTS_UINT512) && defined(__AVX512BW__)
-  [[nodiscard]] static inline __attribute__((always_inline)) __mmask64 byte_mask_upto(std::size_t count) {
-    if (count >= 64) {
-      return static_cast<__mmask64>(~0ULL);
-    }
-    if (count == 0) {
-      return 0;
-    }
-    return (static_cast<__mmask64>(1) << count) - 1;
-  }
-#endif
-
   static inline __attribute__((always_inline)) uint64_t
   blend_scalar_bits(uint64_t when_true, uint64_t when_false, bool cond) {
-#ifdef SN_OBLIV_CT_SUPPORTS_UINT128
-    const __m128i vec_true = _mm_set1_epi64x(static_cast<long long>(when_true));
-    const __m128i vec_false = _mm_set1_epi64x(static_cast<long long>(when_false));
-#if defined(__SSE4_1__)
-    const __m128i mask = _mm_set1_epi64x(-static_cast<long long>(cond));
-    const __m128i blended = _mm_blendv_epi8(vec_false, vec_true, mask);
-#else
-    const __m128i mask = _mm_set1_epi64x(-static_cast<long long>(cond));
-    const __m128i blended = _mm_or_si128(_mm_and_si128(mask, vec_true), _mm_andnot_si128(mask, vec_false));
-#endif
-    return static_cast<uint64_t>(_mm_cvtsi128_si64(blended));
-#else
-    const uint64_t mask = static_cast<uint64_t>(0) - static_cast<uint64_t>(cond);
+    const auto mask = condition_mask(cond);
     return (when_true & mask) | (when_false & ~mask);
-#endif
   }
 
   template <typename T> static inline __attribute__((always_inline)) uint64_t load_scalar_bits(const T* ptr) {
@@ -194,64 +166,6 @@ struct backend_x64 final {
     store_scalar_bits(b, next_b);
   }
 
-  static inline __attribute__((always_inline)) void ct_set_u64_asm(
-      uint8_t* dst_bytes, const uint8_t* src_bytes, uint64_t mask64
-  ) {
-    uint64_t dst_word;
-    uint64_t src_word;
-    uint64_t diff;
-    asm volatile("mov %[dst_word], qword ptr [%[dst]]\n\t"
-                 "mov %[src_word], qword ptr [%[src]]\n\t"
-                 "mov %[diff], %[src_word]\n\t"
-                 "xor %[diff], %[dst_word]\n\t"
-                 "and %[diff], %[mask]\n\t"
-                 "xor %[dst_word], %[diff]\n\t"
-                 "mov qword ptr [%[dst]], %[dst_word]\n\t"
-                 : [dst_word] "=&r"(dst_word), [src_word] "=&r"(src_word), [diff] "=&r"(diff)
-                 : [dst] "r"(dst_bytes), [src] "r"(src_bytes), [mask] "r"(mask64)
-                 : "cc", "memory");
-  }
-
-  static inline __attribute__((always_inline)) void ct_select_u64_asm(
-      uint8_t* out_bytes, const uint8_t* a_bytes, const uint8_t* b_bytes, uint64_t mask64
-  ) {
-    uint64_t a_word;
-    uint64_t b_word;
-    uint64_t diff;
-    uint64_t out_word;
-    asm volatile("mov %[a_word], qword ptr [%[a]]\n\t"
-                 "mov %[b_word], qword ptr [%[b]]\n\t"
-                 "mov %[diff], %[a_word]\n\t"
-                 "xor %[diff], %[b_word]\n\t"
-                 "and %[diff], %[mask]\n\t"
-                 "mov %[out_word], %[b_word]\n\t"
-                 "xor %[out_word], %[diff]\n\t"
-                 "mov qword ptr [%[out]], %[out_word]\n\t"
-                 : [a_word] "=&r"(a_word), [b_word] "=&r"(b_word), [diff] "=&r"(diff), [out_word] "=&r"(out_word)
-                 : [a] "r"(a_bytes), [b] "r"(b_bytes), [mask] "r"(mask64), [out] "r"(out_bytes)
-                 : "cc", "memory");
-  }
-
-  static inline __attribute__((always_inline)) void ct_swap_u64_asm(
-      uint8_t* a_bytes, uint8_t* b_bytes, uint64_t mask64
-  ) {
-    uint64_t a_word;
-    uint64_t b_word;
-    uint64_t diff;
-    asm volatile("mov %[a_word], qword ptr [%[a]]\n\t"
-                 "mov %[b_word], qword ptr [%[b]]\n\t"
-                 "mov %[diff], %[a_word]\n\t"
-                 "xor %[diff], %[b_word]\n\t"
-                 "and %[diff], %[mask]\n\t"
-                 "xor %[a_word], %[diff]\n\t"
-                 "xor %[b_word], %[diff]\n\t"
-                 "mov qword ptr [%[a]], %[a_word]\n\t"
-                 "mov qword ptr [%[b]], %[b_word]\n\t"
-                 : [a_word] "=&r"(a_word), [b_word] "=&r"(b_word), [diff] "=&r"(diff)
-                 : [a] "r"(a_bytes), [b] "r"(b_bytes), [mask] "r"(mask64)
-                 : "cc", "memory");
-  }
-
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT128
 
   static inline void ct_setc_u128(uint128_t* out, uint128_t src, bool cond) {
@@ -283,10 +197,9 @@ struct backend_x64 final {
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT512
 
   static inline void ct_setc_u512(uint512_t* out, uint512_t src, bool cond) {
-    const __mmask8 k = bool_to_mask8(cond);
     const __m512i val_out = _mm512_load_si512(out);
 
-    const __m512i result = _mm512_mask_mov_epi64(val_out, k, src);
+    const __m512i result = ct_select_u512(src, val_out, cond);
     _mm512_store_si512(out, result);
   }
 #endif
@@ -554,12 +467,6 @@ struct backend_x64 final {
     const size_t total_bytes = count * sizeof(T);
     size_t offset = 0;
     const auto masks = make_condition_masks(cond);
-#ifdef __x86_64__
-    if (total_bytes == 8) {
-      ct_set_u64_asm(dst_bytes, src_bytes, masks.mask64);
-      return;
-    }
-#endif
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT128
 
     if (total_bytes == 16) {
@@ -588,7 +495,7 @@ struct backend_x64 final {
     for (; offset + 64 <= total_bytes; offset += 64) {
       const __m512i dst_vec = _mm512_loadu_si512(reinterpret_cast<const void*>(dst_bytes + offset));
       const __m512i src_vec = _mm512_loadu_si512(reinterpret_cast<const void*>(src_bytes + offset));
-      const __m512i blended = _mm512_mask_blend_epi64(masks.blend64, dst_vec, src_vec);
+      const __m512i blended = _mm512_ternarylogic_epi64(masks.vec512, src_vec, dst_vec, 0xca);
       _mm512_storeu_si512(reinterpret_cast<void*>(dst_bytes + offset), blended);
     }
 #endif
@@ -611,18 +518,6 @@ struct backend_x64 final {
           _mm_or_si128(_mm_and_si128(masks.vec128, src_vec), _mm_andnot_si128(masks.vec128, dst_vec));
 #endif
       _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bytes + offset), blended);
-    }
-#endif
-#if defined(SN_OBLIV_CT_SUPPORTS_UINT512) && defined(__AVX512BW__)
-    const std::size_t remaining_bytes = total_bytes - offset;
-    if (remaining_bytes > 0) {
-      const __mmask64 tail_mask = byte_mask_upto(remaining_bytes);
-      const __mmask64 select_mask = masks.cond ? tail_mask : 0;
-      const __m512i dst_tail = _mm512_maskz_loadu_epi8(tail_mask, dst_bytes + offset);
-      const __m512i src_tail = _mm512_maskz_loadu_epi8(tail_mask, src_bytes + offset);
-      const __m512i blended_tail = _mm512_mask_blend_epi8(select_mask, dst_tail, src_tail);
-      _mm512_mask_storeu_epi8(dst_bytes + offset, tail_mask, blended_tail);
-      offset = total_bytes;
     }
 #endif
     for (; offset + 8 <= total_bytes; offset += 8) {
@@ -662,12 +557,6 @@ struct backend_x64 final {
     const size_t total_bytes = count * sizeof(T);
     size_t offset = 0;
     const auto masks = make_condition_masks(cond);
-#ifdef __x86_64__
-    if (total_bytes == 8) {
-      ct_select_u64_asm(out_bytes, a_bytes, b_bytes, masks.mask64);
-      return;
-    }
-#endif
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT128
 
     if (total_bytes == 16) {
@@ -695,7 +584,7 @@ struct backend_x64 final {
     for (; offset + 64 <= total_bytes; offset += 64) {
       const __m512i a_vec = _mm512_loadu_si512(reinterpret_cast<const void*>(a_bytes + offset));
       const __m512i b_vec = _mm512_loadu_si512(reinterpret_cast<const void*>(b_bytes + offset));
-      const __m512i blended = _mm512_mask_blend_epi64(masks.blend64, b_vec, a_vec);
+      const __m512i blended = _mm512_ternarylogic_epi64(masks.vec512, a_vec, b_vec, 0xca);
       _mm512_storeu_si512(reinterpret_cast<void*>(out_bytes + offset), blended);
     }
 #endif
@@ -717,18 +606,6 @@ struct backend_x64 final {
       const __m128i blended = _mm_or_si128(_mm_and_si128(masks.vec128, a_vec), _mm_andnot_si128(masks.vec128, b_vec));
 #endif
       _mm_storeu_si128(reinterpret_cast<__m128i*>(out_bytes + offset), blended);
-    }
-#endif
-#if defined(SN_OBLIV_CT_SUPPORTS_UINT512) && defined(__AVX512BW__)
-    const std::size_t remaining_bytes = total_bytes - offset;
-    if (remaining_bytes > 0) {
-      const __mmask64 tail_mask = byte_mask_upto(remaining_bytes);
-      const __mmask64 select_mask = masks.cond ? tail_mask : 0;
-      const __m512i a_tail = _mm512_maskz_loadu_epi8(tail_mask, a_bytes + offset);
-      const __m512i b_tail = _mm512_maskz_loadu_epi8(tail_mask, b_bytes + offset);
-      const __m512i blended_tail = _mm512_mask_blend_epi8(select_mask, b_tail, a_tail);
-      _mm512_mask_storeu_epi8(out_bytes + offset, tail_mask, blended_tail);
-      offset = total_bytes;
     }
 #endif
     for (; offset + 8 <= total_bytes; offset += 8) {
@@ -763,12 +640,6 @@ struct backend_x64 final {
     const size_t total_bytes = count * sizeof(T);
     size_t offset = 0;
     const auto masks = make_condition_masks(cond);
-#ifdef __x86_64__
-    if (total_bytes == 8) {
-      ct_swap_u64_asm(a_bytes, b_bytes, masks.mask64);
-      return;
-    }
-#endif
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT128
 
     if (total_bytes == 16) {
@@ -830,20 +701,6 @@ struct backend_x64 final {
       const __m128i next_b = _mm_xor_si128(b_vec, masked);
       _mm_storeu_si128(reinterpret_cast<__m128i*>(a_bytes + offset), next_a);
       _mm_storeu_si128(reinterpret_cast<__m128i*>(b_bytes + offset), next_b);
-    }
-#endif
-#if defined(SN_OBLIV_CT_SUPPORTS_UINT512) && defined(__AVX512BW__)
-    const std::size_t remaining_bytes = total_bytes - offset;
-    if (remaining_bytes > 0) {
-      const __mmask64 tail_mask = byte_mask_upto(remaining_bytes);
-      const __mmask64 select_mask = masks.cond ? tail_mask : 0;
-      const __m512i a_tail = _mm512_maskz_loadu_epi8(tail_mask, a_bytes + offset);
-      const __m512i b_tail = _mm512_maskz_loadu_epi8(tail_mask, b_bytes + offset);
-      const __m512i next_a = _mm512_mask_blend_epi8(select_mask, a_tail, b_tail);
-      const __m512i next_b = _mm512_mask_blend_epi8(select_mask, b_tail, a_tail);
-      _mm512_mask_storeu_epi8(a_bytes + offset, tail_mask, next_a);
-      _mm512_mask_storeu_epi8(b_bytes + offset, tail_mask, next_b);
-      offset = total_bytes;
     }
 #endif
     for (; offset + 8 <= total_bytes; offset += 8) {
@@ -1003,7 +860,7 @@ struct backend_x64 final {
     for (size_t i = 0; i < count; ++i) {
       const __m512i dst_vec = _mm512_load_si512(dst + i);
       const __m512i src_vec = _mm512_load_si512(src + i);
-      const __m512i blended = _mm512_mask_blend_epi64(masks.blend64, dst_vec, src_vec);
+      const __m512i blended = _mm512_ternarylogic_epi64(masks.vec512, src_vec, dst_vec, 0xca);
       _mm512_store_si512(dst + i, blended);
     }
   }
@@ -1021,7 +878,7 @@ struct backend_x64 final {
     for (size_t i = 0; i < count; ++i) {
       const __m512i a_vec = _mm512_load_si512(a + i);
       const __m512i b_vec = _mm512_load_si512(b + i);
-      const __m512i blended = _mm512_mask_blend_epi64(masks.blend64, b_vec, a_vec);
+      const __m512i blended = _mm512_ternarylogic_epi64(masks.vec512, a_vec, b_vec, 0xca);
       _mm512_store_si512(out + i, blended);
     }
   }
@@ -1153,9 +1010,8 @@ struct backend_x64 final {
 #ifdef SN_OBLIV_CT_SUPPORTS_UINT512
 
   static inline uint512_t ct_select_u512(uint512_t a, uint512_t b, bool cond) {
-    const __mmask8 k = cond ? 0xFF : 0x00;
-
-    return _mm512_mask_blend_epi64(k, b, a);
+    const auto mask = _mm512_set1_epi64(-static_cast<long long>(cond));
+    return _mm512_ternarylogic_epi64(mask, a, b, 0xca);
   }
 #endif
 
@@ -1298,8 +1154,7 @@ struct backend_x64 final {
 #endif
       const __m512i dst_val = _mm512_load_si512(out_vec);
       const __m512i src_val = _mm512_load_si512(src_vec);
-      const __mmask8 mask = bool_to_mask8(cond);
-      const __m512i result = _mm512_mask_blend_epi64(mask, dst_val, src_val);
+      const __m512i result = ct_select_u512(src_val, dst_val, cond);
       _mm512_store_si512(out_vec, result);
     }
 #endif
@@ -1366,8 +1221,7 @@ struct backend_x64 final {
 #endif
       const __m512i val_a = _mm512_load_si512(a_vec);
       const __m512i val_b = _mm512_load_si512(b_vec);
-      const __mmask8 mask = bool_to_mask8(cond);
-      const __m512i result = _mm512_mask_blend_epi64(mask, val_b, val_a);
+      const __m512i result = ct_select_u512(val_a, val_b, cond);
       _mm512_store_si512(out_vec, result);
     }
 #endif

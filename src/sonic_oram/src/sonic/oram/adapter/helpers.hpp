@@ -37,6 +37,9 @@ inline std::uint64_t derive_leaf(sn::crypto::prf& prf, std::uint64_t leaf_count,
 
   std::uint64_t value = 0;
   sn::obliv::memcpy(&value, output.data(), sizeof(value));
+  if (leaf_count != 0 && (leaf_count & (leaf_count - 1)) == 0) {
+    return value & (leaf_count - 1);
+  }
   return leaf_count == 0 ? 0 : (value % leaf_count);
 }
 

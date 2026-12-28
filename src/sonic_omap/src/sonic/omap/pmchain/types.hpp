@@ -5,6 +5,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "sonic/omap/pmchain/position_map.hpp"
+
 namespace sn::omap::pmchain {
 
 struct config {
@@ -38,17 +40,7 @@ template <typename O2THClient, typename OramClient> struct types {
   static_assert(posmap_block_bytes >= 8, "pmchain::types: o2th block size too small for position tuple");
   static_assert(std::is_integral_v<key_type>, "pmchain::types requires integral key type");
 
-  struct operation {
-    key_type key{};
-    bool is_write = false;
-    bool is_dummy = false;
-    std::uint32_t extra_data = 0;
-  };
-
-  struct addrctr_tuple {
-    std::uint32_t address = 0;
-    std::uint32_t counter = 0;
-  };
+  using operation = typename position_map<O2THClient>::operation;
 
   struct worker_state {
     typename oram_state_type::access_scratch scratch{};

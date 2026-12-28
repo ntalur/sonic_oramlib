@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -52,8 +53,8 @@ public:
       cached_tasks_[logical].assign([copy = base, logical]() mutable noexcept {
         detail::invoke_worker_callable(copy, logical, logical);
       });
-      pool_->schedule(cached_tasks_[logical]);
     }
+    pool_->schedule_team(std::span(cached_tasks_).first(background));
 
     detail::invoke_worker_callable(base, background, background);
 

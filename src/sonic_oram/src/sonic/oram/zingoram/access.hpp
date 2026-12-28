@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <utility>
 
-#include "sonic/crypto/buffered_prng.hpp"
 #include "sonic/obliv/ops/core_ops.hpp"
 #include "sonic/obliv/ops/struct_ops.hpp"
 #include "sonic/obliv/types/choice.hpp"
@@ -33,7 +32,6 @@ typename Traits::block_t read_path(
   auto& topo = st.topology();
   auto& storage = st.storage();
   auto& uid_gen = st.uid_gen();
-  auto& prng = st.prng();
   auto& geom = st.shape();
   const auto& derived = st.derived();
   const auto mode = derived.single_thread_access ? bucket_access_mode::serial : bucket_access_mode::concurrent;
@@ -69,7 +67,7 @@ typename Traits::block_t read_path(
 
     // guarded access to bucket
     auto [bucket_block, block_is_real] =
-        guarded_bucket_access<Traits>(bucket, epoch, scratch, uid_gen, prng, req.address, mode);
+        guarded_bucket_access<Traits>(bucket, epoch, scratch, uid_gen, scratch.shuffle, req.address, mode);
 
     // take block if it's real and our hand is empty
     auto have_hand = hand.is_real();
